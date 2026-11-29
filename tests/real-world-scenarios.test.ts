@@ -25,6 +25,11 @@ import {
   getChallengePhase,
   applyLateTravelLock,
   normalizeLog,
+  computeMemberTimeline,
+  applyHabitChange,
+  getMemberHabits,
+  getMemberConfig,
+  addDays,
 } from '../src/services/rulesEngine.ts';
 
 // Helper: produce a fully completed day's tasks
@@ -789,5 +794,102 @@ describe('Custom habit data survives saving and reloading', () => {
     assert.strictEqual(validateDayTasks(normalizeLog(log, cfg), cfg).allCompleted, false); // push-ups missing
     log.tasks.custom = { ...log.tasks.custom, custom_pushups: { completed: true, value: 50 } };
     assert.strictEqual(validateDayTasks(normalizeLog(JSON.parse(JSON.stringify(log)), cfg), cfg).allCompleted, true);
+  });
+});
+
+describe('Personal habit lists & per-member timelines', () => {
+  const base: ChallengeConfig = normalizeConfig({ ...DEFAULT_CONFIG, startDate: '2026-11-11', durationDays: 75 });
+  const done = (date: string, cfg: ChallengeConfig, uid = 'user_1') => completeAllTasks(createDefaultLog(date, cfg, uid), cfg);
+  const logsDone = (from: string, to: string, cfg: ChallengeConfig, skip: string[] = []) => {
+    const out: Record<string, DailyLog> = {};
+    for (let d = from; d <= to; d = addDays(d, 1)) if (!skip.includes(d)) out[d] = done(d, cfg);
+    return out;
+  };
+
+  it('no misses: run keeps the squad dates', () => {
+    const t = computeMemberTimeline(base, 'user_1', logsDone('2026-11-11', '2026-11-19', base), { today: '2026-11-20' });
+    assert.strictEqual(t.startDate, '2026-11-11');
+    assert.strictEqual(t.endDate, '2027-01-24');
+    assert.strictEqual(t.resets.length, 0);
+  });
+
+  it('a missed day restarts the run the next day and moves the end date', () => {
+    const logs = logsDone('2026-11-11', '2026-11-19', base, ['2026-11-15']);
+    const t = computeMemberTimeline(base, 'user_1', logs, { today: '2026-11-20' });
+    assert.strictEqual(t.startDate, '2026-11-16');
+    assert.strictEqual(t.endDate, addDays('2026-11-16', 74));
+    assert.deepStrictEqual(t.resets, [{ date: '2026-11-15', reason: 'missed', restartDate: '2026-11-16' }]);
+    assert.strictEqual(t.missedDays, 1);
+    // Their screens count from the new Day 1
+    const cfg = getMemberConfig(base, t, '2026-11-20');
+    assert.strictEqual(getDayNumber('2026-11-20', cfg.startDate), 5);
+  });
+
+  it('yesterday missed -> today is Day 1', () => {
+    const logs = logsDone('2026-11-11', '2026-11-18', base);
+    const t = computeMemberTimeline(base, 'user_1', logs, { today: '2026-11-20' });
+    assert.strictEqual(t.startDate, '2026-11-20');
+  });
+
+  it("changing one member's habits restarts only that member, today, with their own list", () => {
+    const extra = {
+      id: 'custom_cold',
+      name: 'Cold Shower',
+      description: '',
+      enabled: true,
+      required: true,
+      category: 'custom' as const,
+      targetType: 'checkbox' as const,
+    };
+    const { patch, restarted } = applyHabitChange(base, ['user_1', 'user_2'], 'user_1', [...(base.habits || []), extra], '2026-11-20');
+    assert.deepStrictEqual(restarted, ['user_1']);
+    const cfg = normalizeConfig({ ...base, ...patch });
+    assert.ok(getMemberHabits(cfg, 'user_1', '2026-11-20').some(h => h.id === 'custom_cold'));
+    assert.ok(!getMemberHabits(cfg, 'user_1', '2026-11-19').some(h => h.id === 'custom_cold')); // past days keep old rules
+    assert.ok(!getMemberHabits(cfg, 'user_2', '2026-11-20').some(h => h.id === 'custom_cold'));
+
+    const logs = logsDone('2026-11-11', '2026-11-19', base);
+    const t1 = computeMemberTimeline(cfg, 'user_1', logs, { today: '2026-11-20' });
+    assert.strictEqual(t1.startDate, '2026-11-20');
+    assert.strictEqual(t1.resets[0].reason, 'habits');
+    const t2 = computeMemberTimeline(cfg, 'user_2', logs, { today: '2026-11-20' });
+    assert.strictEqual(t2.startDate, '2026-11-11');
+  });
+
+  it('a default-list change restarts everyone following it, but not members with a personal list', () => {
+    const personal = (base.habits || []).filter(h => h.id !== 'family');
+    const step1 = normalizeConfig({ ...base, ...applyHabitChange(base, ['user_1', 'user_2'], 'user_2', personal, '2026-11-12').patch });
+    const { restarted } = applyHabitChange(
+      step1,
+      ['user_1', 'user_2'],
+      'default',
+      (step1.habits || []).filter(h => h.id !== 'reading'),
+      '2026-11-20'
+    );
+    assert.deepStrictEqual(restarted, ['user_1']);
+  });
+
+  it('saving the same list resets nobody; changes before the start date reset nobody either', () => {
+    assert.deepStrictEqual(applyHabitChange(base, ['user_1'], 'user_1', base.habits || [], '2026-11-20').restarted, []);
+    const early = applyHabitChange(base, ['user_1'], 'user_1', (base.habits || []).slice(1), '2026-11-01');
+    assert.deepStrictEqual(early.restarted, []);
+    const cfg = normalizeConfig({ ...base, ...early.patch });
+    assert.strictEqual(getMemberHabits(cfg, 'user_1', '2026-11-11').length, (base.habits || []).length - 1);
+  });
+
+  it('a habit restart survives saving and reloading the config (JSON)', () => {
+    const { patch } = applyHabitChange(base, ['user_1'], 'user_1', (base.habits || []).slice(1), '2026-11-20');
+    const reloaded = normalizeConfig(JSON.parse(JSON.stringify({ ...base, ...patch })));
+    const t = computeMemberTimeline(reloaded, 'user_1', logsDone('2026-11-11', '2026-11-20', base), { today: '2026-11-21' });
+    assert.strictEqual(t.startDate, '2026-11-20');
+  });
+
+  it('someone who joined mid-challenge starts on their join day', () => {
+    const t = computeMemberTimeline(base, 'user_3', logsDone('2026-11-18', '2026-11-19', base), {
+      today: '2026-11-20',
+      joinedOn: '2026-11-18',
+    });
+    assert.strictEqual(t.startDate, '2026-11-18');
+    assert.strictEqual(t.resets.length, 0);
   });
 });

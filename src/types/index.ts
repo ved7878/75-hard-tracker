@@ -34,6 +34,34 @@ export interface HabitConfig {
   icon?: string;
 }
 
+/**
+ * One challenger's personal habit list. Any change to it (add / remove / edit / switch a
+ * habit on or off) restarts that challenger at Day 1 on the day of the change.
+ */
+export interface MemberHabitPlan {
+  /** Personal habit list. Undefined = follows the squad default list (config.habits) */
+  habits?: HabitConfig[];
+  /**
+   * The habit list in effect from each date (oldest first), so past days stay scored by the
+   * rules they were played under. Each `from` after the challenge start is a restart date.
+   */
+  history?: Array<{ from: string; habits: HabitConfig[] }>;
+}
+
+/** Where a challenger's current 75-day run sits, after every reset so far */
+export interface MemberTimeline {
+  userId: string;
+  /** Day 1 of the current run (moves forward on every reset) */
+  startDate: string;
+  /** Last day of the current run: startDate + duration - 1 */
+  endDate: string;
+  /** Every reset, oldest first: a missed day (run restarts the day after) or a habit change (restarts that day) */
+  resets: Array<{ date: string; reason: 'missed' | 'habits'; restartDate: string }>;
+  longestStreak: number;
+  /** Past days that failed (each one reset the run when strict reset is on) */
+  missedDays: number;
+}
+
 export interface ChallengeConfig {
   startDate: string; // YYYY-MM-DD (e.g. '2026-11-11')
   durationDays: number; // 75
@@ -41,7 +69,9 @@ export interface ChallengeConfig {
   depositAmount: number; // 2000 per user
   currencySymbol: string; // '₹'
   penaltyEnabled: boolean; // true = peer penalty & redistribution active; false = completely disabled and hidden
-  habits?: HabitConfig[]; // list of active challenge habits (core + custom)
+  habits?: HabitConfig[]; // squad default habit list (core + custom)
+  /** Personal habit lists by challenger id (members without one follow `habits`) */
+  memberPlans?: Record<string, MemberHabitPlan>;
   wakeUpTarget: string; // '06:00'
   wakeUpTravelTarget: string; // '08:00'
   wakeUpGraceMinutes: number; // check-in buffer after the target (e.g. 10 -> 6:10 AM)

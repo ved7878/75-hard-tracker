@@ -16,7 +16,16 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useChallenge } from '../../context/ChallengeContext';
-import { formatDate, getDayNumber, getEndDate, formatPrettyDate, DEFAULT_HABITS } from '../../services/rulesEngine';
+import {
+  formatDate,
+  getDayNumber,
+  getEndDate,
+  formatPrettyDate,
+  normalizeHabitList,
+  getMemberHabits,
+  hasPersonalHabits,
+  applyHabitChange,
+} from '../../services/rulesEngine';
 import { UserProfile, ChallengeConfig, HabitConfig } from '../../types';
 import { AddUserModal } from './AddUserModal';
 import { AdminDayEditor } from './AdminDayEditor';
@@ -68,8 +77,11 @@ export const AdminPanelScreen: React.FC<AdminPanelScreenProps> = ({ dayTarget })
     rejectException,
     adminDeleteUser,
     adminResetPassword,
-    config,
+    // The admin panel always edits the SQUAD config – never the previewed challenger's copy
+    baseConfig: config,
     updateConfig,
+    updateMemberHabits,
+    memberTimelines,
     dbSettings,
     updateDbSettings,
     depositLedger,
@@ -117,15 +129,47 @@ export const AdminPanelScreen: React.FC<AdminPanelScreenProps> = ({ dayTarget })
   const [editingHabit, setEditingHabit] = useState<Partial<HabitConfig> | null>(null);
   const [habitMsg, setHabitMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [habitSaving, setHabitSaving] = useState(false);
+  // Whose list is being edited: 'default' (squad default) or a challenger id
+  const [habitOwner, setHabitOwner] = useState<string>('default');
+  const todayStr = formatDate(new Date());
+  const ownerUser = challengers.find(c => c.id === habitOwner);
+  const owner = ownerUser ? ownerUser.id : 'default';
+  const ownerHasPersonal = owner !== 'default' && hasPersonalHabits(config, owner);
+  const habitList: HabitConfig[] =
+    owner === 'default' ? normalizeHabitList(config.habits) : getMemberHabits(config, owner, todayStr);
+  const followingDefault = challengers.filter(c => !hasPersonalHabits(config, c.id));
 
-  const habitList: HabitConfig[] = config.habits && config.habits.length > 0 ? config.habits : DEFAULT_HABITS;
+  const nameOf = (id: string) => challengers.find(c => c.id === id)?.name || id;
+  const listNames = (ids: string[]) =>
+    ids.length <= 2 ? ids.map(nameOf).join(' & ') : `${ids.slice(0, -1).map(nameOf).join(', ')} & ${nameOf(ids[ids.length - 1])}`;
 
-  const saveHabits = async (updated: HabitConfig[], doneText: string) => {
+  /**
+   * Saves a habit list for the selected owner. Any real change restarts the affected
+   * challenger(s) at Day 1 today, so the referee confirms first.
+   * Returns false when the referee cancels.
+   */
+  const saveHabits = async (updated: HabitConfig[] | null, doneText: string, what?: string): Promise<boolean> => {
+    const ids = challengers.map(c => c.id);
+    const { restarted } = applyHabitChange(config, ids, owner, updated, todayStr);
+    if (restarted.length > 0) {
+      const newEnd = formatPrettyDate(getEndDate(todayStr, config.durationDays), { day: 'numeric', month: 'short', year: 'numeric' });
+      const ok = window.confirm(
+        `${what ? `${what}\n\n` : ''}This restarts ${listNames(restarted)} from Day 1 today (0 days done). ` +
+          `New end date: ${newEnd}. Continue?`
+      );
+      if (!ok) return false;
+    }
     setHabitSaving(true);
     setHabitMsg(null);
-    const res = await updateConfig({ habits: updated });
+    const res = await updateMemberHabits(owner, updated);
     setHabitSaving(false);
-    setHabitMsg(res.success ? { ok: true, text: doneText } : { ok: false, text: `Saved on this device only. ${res.message || ''}` });
+    const restartText = res.restarted.length ? ` ${listNames(res.restarted)} restarted at Day 1 today.` : '';
+    setHabitMsg(
+      res.success
+        ? { ok: true, text: `${doneText}${restartText}` }
+        : { ok: false, text: `Saved on this device only. ${res.message || ''}` }
+    );
+    return true;
   };
 
   const handleOpenAddHabit = () => {
@@ -173,9 +217,16 @@ export const AdminPanelScreen: React.FC<AdminPanelScreenProps> = ({ dayTarget })
       };
       updated = [...current, newHabit];
     }
-    setIsHabitSheetOpen(false);
-    setEditingHabit(null);
-    await saveHabits(updated, editingHabit.id ? `"${name}" updated.` : `"${name}" added - it's on everyone's checklist now.`);
+    const forWhom = owner === 'default' ? 'the squad default list' : `${ownerUser?.name}'s list`;
+    const saved = await saveHabits(
+      updated,
+      editingHabit.id ? `"${name}" updated.` : `"${name}" added to ${forWhom}.`,
+      editingHabit.id ? `Update "${name}" on ${forWhom}?` : `Add "${name}" to ${forWhom}?`
+    );
+    if (saved) {
+      setIsHabitSheetOpen(false);
+      setEditingHabit(null);
+    }
   };
 
   const handleToggleHabitEnabled = (id: string, enabled: boolean) => {
@@ -186,9 +237,17 @@ export const AdminPanelScreen: React.FC<AdminPanelScreenProps> = ({ dayTarget })
 
   const handleDeleteHabit = (id: string) => {
     const h = habitList.find(x => x.id === id);
-    if (window.confirm(`Delete "${h?.name || 'this habit'}"? It disappears from every checklist. Past ticks stay in the logs.`)) {
-      saveHabits(habitList.filter(x => x.id !== id), `"${h?.name || 'Habit'}" deleted.`);
-    }
+    const what = `Delete "${h?.name || 'this habit'}"? Past ticks stay in the logs.`;
+    // With nobody to restart (e.g. before the start date) still ask before deleting
+    const ids = challengers.map(c => c.id);
+    const updated = habitList.filter(x => x.id !== id);
+    if (applyHabitChange(config, ids, owner, updated, todayStr).restarted.length === 0 && !window.confirm(what)) return;
+    saveHabits(updated, `"${h?.name || 'Habit'}" deleted.`, what);
+  };
+
+  const handleUseDefaultList = () => {
+    if (!ownerUser) return;
+    saveHabits(null, `${ownerUser.name} is back on the squad default list.`, `Put ${ownerUser.name} back on the squad default list?`);
   };
 
   if (!isAdmin) {
@@ -274,7 +333,7 @@ export const AdminPanelScreen: React.FC<AdminPanelScreenProps> = ({ dayTarget })
                   <div className="flex-1 min-w-0">
                     <p className="text-[15px] font-semibold text-white">{req.userName}</p>
                     <p className="text-[13px] text-zinc-500">
-                      Day {getDayNumber(req.date, config.startDate)} · {formatPrettyDate(req.date)}
+                      Day {getDayNumber(req.date, memberTimelines[req.userId]?.startDate || config.startDate)} · {formatPrettyDate(req.date)}
                     </p>
                   </div>
                   <Chip tone="amber">Pending</Chip>
@@ -364,13 +423,69 @@ export const AdminPanelScreen: React.FC<AdminPanelScreenProps> = ({ dayTarget })
       {/* HABITS */}
       {tab === 'habits' && (
         <div className="space-y-3">
+          {/* Whose list */}
+          <div className="flex gap-1.5 overflow-x-auto no-scrollbar -mx-4 px-4">
+            {[{ id: 'default', label: 'Squad default', avatar: '👥' }, ...challengers.map(c => ({ id: c.id, label: c.name, avatar: c.avatar }))].map(o => (
+              <button
+                key={o.id}
+                onClick={() => {
+                  setHabitOwner(o.id);
+                  setHabitMsg(null);
+                }}
+                className={`h-9 px-3 rounded-full text-[13px] font-semibold whitespace-nowrap flex items-center gap-1.5 transition ${
+                  owner === o.id ? 'bg-emerald-500 text-ink-950' : 'bg-white/[0.06] text-zinc-300'
+                }`}
+              >
+                <span>{o.avatar}</span>
+                {o.label}
+                {o.id !== 'default' && hasPersonalHabits(config, o.id) && (
+                  <span className={`w-1.5 h-1.5 rounded-full ${owner === o.id ? 'bg-ink-950' : 'bg-violet-400'}`} />
+                )}
+              </button>
+            ))}
+          </div>
+
+          {ownerUser ? (
+            (() => {
+              const t = memberTimelines[ownerUser.id];
+              const day = t ? getDayNumber(todayStr, t.startDate) : 0;
+              const fmt = (d: string) => formatPrettyDate(d, { day: 'numeric', month: 'short', year: 'numeric' });
+              return (
+                <Card className="space-y-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[15px] font-semibold text-white">
+                      {ownerUser.avatar} {ownerUser.name}
+                    </span>
+                    {ownerHasPersonal ? <Chip tone="violet">Personal list</Chip> : <Chip tone="neutral">Follows squad default</Chip>}
+                  </div>
+                  {t && (
+                    <p className="text-[13px] text-zinc-400">
+                      {day >= 1 ? `Day ${Math.min(day, config.durationDays)} of ${config.durationDays}` : 'Not started'} · {fmt(t.startDate)} → {fmt(t.endDate)}
+                      {t.resets.length > 0 && ` · ${t.resets.length} reset${t.resets.length === 1 ? '' : 's'}`}
+                    </p>
+                  )}
+                  {ownerHasPersonal && (
+                    <button onClick={handleUseDefaultList} disabled={habitSaving} className="btn-secondary btn-sm">
+                      Use squad default list
+                    </button>
+                  )}
+                </Card>
+              );
+            })()
+          ) : (
+            <p className="text-[13px] text-zinc-400">
+              The squad default applies to everyone without a personal list
+              {followingDefault.length > 0 ? ` (${followingDefault.map(c => c.name).join(', ')})` : ' (nobody right now)'}.
+            </p>
+          )}
+
           <div className="flex items-center justify-between">
             <div>
               <p className="text-[15px] font-semibold text-white">
-                Challenge Habits ({habitList.filter(h => h.enabled !== false).length} active)
+                {ownerUser ? `${ownerUser.name}'s habits` : 'Squad default habits'} ({habitList.filter(h => h.enabled !== false).length} active)
               </p>
               <p className="text-[13px] text-zinc-400">
-                {habitSaving ? 'Saving…' : 'Changes save instantly and apply to every checklist.'}
+                {habitSaving ? 'Saving…' : 'Adding, removing or editing a habit restarts them at Day 1 today.'}
               </p>
             </div>
             <button onClick={handleOpenAddHabit} className="btn-primary btn-sm flex items-center gap-1.5">

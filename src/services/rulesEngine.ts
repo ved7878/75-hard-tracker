@@ -4,6 +4,8 @@ import type {
   DailyLog,
   DayStatus,
   HabitConfig,
+  MemberHabitPlan,
+  MemberTimeline,
   StreakStats,
   TaskState,
   UserProfile,
@@ -156,23 +158,192 @@ export function normalizeConfig(config: Partial<ChallengeConfig>): ChallengeConf
   merged.depositAmount = Number.isFinite(deposit) && deposit >= 0 ? deposit : DEFAULT_CONFIG.depositAmount;
   merged.penaltyEnabled = config.penaltyEnabled !== false;
 
-  if (!Array.isArray(config.habits) || config.habits.length === 0) {
-    merged.habits = DEFAULT_HABITS.map(h => ({ ...h }));
-  } else {
-    merged.habits = config.habits.map(h => ({
-      id: String(h.id),
-      name: String(h.name || h.id),
-      description: String(h.description || ''),
-      enabled: h.enabled !== false,
-      required: h.required !== false,
-      category: h.category || (DEFAULT_HABITS.some(d => d.id === h.id) ? 'core' : 'custom'),
-      targetType: h.targetType || 'checkbox',
-      targetValue: h.targetValue,
-      targetUnit: h.targetUnit,
-      icon: h.icon,
-    }));
-  }
+  merged.habits = normalizeHabitList(config.habits);
+
+  const plans: Record<string, MemberHabitPlan> = {};
+  Object.entries(config.memberPlans || {}).forEach(([uid, p]) => {
+    if (!p || typeof p !== 'object') return;
+    const plan: MemberHabitPlan = {};
+    if (Array.isArray(p.habits) && p.habits.length > 0) plan.habits = normalizeHabitList(p.habits);
+    if (Array.isArray(p.history)) {
+      plan.history = p.history
+        .filter(e => e && /^\d{4}-\d{2}-\d{2}$/.test(e.from || '') && Array.isArray(e.habits))
+        .map(e => ({ from: e.from, habits: normalizeHabitList(e.habits) }))
+        .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+    }
+    if (plan.habits || plan.history?.length) plans[uid] = plan;
+  });
+  merged.memberPlans = plans;
   return merged;
+}
+
+/** Cleans a stored habit list (falls back to the built-in 11 when empty) */
+export function normalizeHabitList(list: HabitConfig[] | undefined): HabitConfig[] {
+  if (!Array.isArray(list) || list.length === 0) return DEFAULT_HABITS.map(h => ({ ...h }));
+  return list.map(h => ({
+    id: String(h.id),
+    name: String(h.name || h.id),
+    description: String(h.description || ''),
+    enabled: h.enabled !== false,
+    required: h.required !== false,
+    category: h.category || (DEFAULT_HABITS.some(d => d.id === h.id) ? 'core' : 'custom'),
+    targetType: h.targetType || 'checkbox',
+    targetValue: h.targetValue,
+    targetUnit: h.targetUnit,
+    icon: h.icon,
+  }));
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Personal habit lists & per-member timelines                                                */
+/* ------------------------------------------------------------------------------------------ */
+
+/** Sentinel "from" date for the habit list a member had before their first change */
+const HISTORY_ORIGIN = '0000-01-01';
+
+/** Does this challenger have their own habit list (instead of the squad default)? */
+export function hasPersonalHabits(config: ChallengeConfig, userId: string): boolean {
+  return Boolean(config.memberPlans?.[userId]?.habits);
+}
+
+/** The habit list a challenger plays under on a given date */
+export function getMemberHabits(config: ChallengeConfig, userId: string, date: string): HabitConfig[] {
+  const plan = config.memberPlans?.[userId];
+  const history = plan?.history || [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i].from <= date) return history[i].habits;
+  }
+  return plan?.habits || normalizeHabitList(config.habits);
+}
+
+/** The squad config with a challenger's habit list for that date swapped in */
+export function getMemberDayConfig(config: ChallengeConfig, userId: string, date: string): ChallengeConfig {
+  return { ...config, habits: getMemberHabits(config, userId, date) };
+}
+
+/** Same habits, same order, same settings? (used to skip resets for no-op saves) */
+export function sameHabitList(a: HabitConfig[], b: HabitConfig[]): boolean {
+  return JSON.stringify(normalizeHabitList(a)) === JSON.stringify(normalizeHabitList(b));
+}
+
+/**
+ * Habit change for one challenger (userId) or for everyone following the squad default
+ * ('default'). `habits = null` puts a challenger back on the squad default list.
+ *
+ * Every challenger whose list actually changes gets a history entry from `today`, which the
+ * timeline treats as a restart: today becomes Day 1 again and the end date moves with it.
+ * Returns the new config patch and who was restarted.
+ */
+export function applyHabitChange(
+  config: ChallengeConfig,
+  challengerIds: string[],
+  target: string,
+  habits: HabitConfig[] | null,
+  today: string = formatDate(new Date())
+): { patch: Partial<ChallengeConfig>; restarted: string[] } {
+  const plans: Record<string, MemberHabitPlan> = { ...(config.memberPlans || {}) };
+  const isDefault = target === 'default';
+  const newDefault = isDefault && habits ? normalizeHabitList(habits) : normalizeHabitList(config.habits);
+  const affected = isDefault ? challengerIds.filter(id => !plans[id]?.habits) : challengerIds.filter(id => id === target);
+  const restarted: string[] = [];
+
+  affected.forEach(uid => {
+    const plan: MemberHabitPlan = { ...(plans[uid] || {}) };
+    const oldList = getMemberHabits(config, uid, today);
+    const personal = isDefault ? undefined : habits ? normalizeHabitList(habits) : undefined;
+    const newList = personal || newDefault;
+
+    if (!isDefault) {
+      if (personal) plan.habits = personal;
+      else delete plan.habits;
+    }
+
+    if (!sameHabitList(oldList, newList)) {
+      // Keep what they played under before today; today onwards uses the new list
+      const history = plan.history?.length ? plan.history.filter(e => e.from < today) : [];
+      if (history.length === 0) history.push({ from: HISTORY_ORIGIN, habits: oldList });
+      history.push({ from: today, habits: newList });
+      plan.history = history;
+      if (today >= config.startDate) restarted.push(uid);
+    }
+
+    if (plan.habits || plan.history?.length) plans[uid] = plan;
+    else delete plans[uid];
+  });
+
+  return {
+    patch: { memberPlans: plans, ...(isDefault && habits ? { habits: newDefault } : {}) },
+    restarted,
+  };
+}
+
+/**
+ * Walks a challenger's days from the challenge start (or the day they joined) up to today and
+ * works out their CURRENT run:
+ * - a past day that failed resets the run – Day 1 becomes the next day (strict reset on);
+ * - a habit change resets the run – Day 1 becomes the day of the change;
+ * - the end date is always start + duration - 1, so it moves with every reset.
+ * A run that already reached its full duration is finished and doesn't move any more.
+ */
+export function computeMemberTimeline(
+  config: ChallengeConfig,
+  userId: string,
+  logs: Record<string, DailyLog>,
+  opts: { joinedOn?: string; today?: string } = {}
+): MemberTimeline {
+  const today = opts.today || formatDate(new Date());
+  const duration = Math.max(1, config.durationDays);
+  // Someone added mid-challenge starts on the day they joined (not with weeks of misses)
+  let start = opts.joinedOn && opts.joinedOn > config.startDate ? opts.joinedOn : config.startDate;
+  const restartDates = new Set(
+    (config.memberPlans?.[userId]?.history || []).map(e => e.from).filter(d => d > config.startDate)
+  );
+  const resets: MemberTimeline['resets'] = [];
+  let streak = 0;
+  let longestStreak = 0;
+  let missedDays = 0;
+
+  for (let d = start; d <= today; d = addDays(d, 1)) {
+    if (restartDates.has(d) && d > start) {
+      resets.push({ date: d, reason: 'habits', restartDate: d });
+      start = d;
+      streak = 0;
+    }
+    // Run complete – nothing after it can move the dates
+    if (getDaysDiff(start, d) >= duration) break;
+    if (d === today) {
+      const dayCfg = getMemberDayConfig(config, userId, d);
+      const status = computeDayStatus(logs[d] || createDefaultLog(d, dayCfg, userId), dayCfg);
+      if (status === 'completed' || status === 'exempt') longestStreak = Math.max(longestStreak, streak + 1);
+      break; // today is still in play
+    }
+
+    const dayCfg = getMemberDayConfig(config, userId, d);
+    const status = computeDayStatus(logs[d] || createDefaultLog(d, dayCfg, userId), dayCfg);
+    if (status === 'completed' || status === 'exempt') {
+      streak++;
+      longestStreak = Math.max(longestStreak, streak);
+    } else {
+      missedDays++;
+      streak = 0;
+      if (config.strictResetOnMiss) {
+        const next = addDays(d, 1);
+        resets.push({ date: d, reason: 'missed', restartDate: next });
+        start = next;
+      }
+    }
+  }
+
+  return { userId, startDate: start, endDate: getEndDate(start, duration), resets, longestStreak, missedDays };
+}
+
+/** The config a challenger's screens run on: their habits today + their current run's dates */
+export function getMemberConfig(config: ChallengeConfig, timeline: MemberTimeline, today: string = formatDate(new Date())): ChallengeConfig {
+  return {
+    ...getMemberDayConfig(config, timeline.userId, today),
+    startDate: timeline.startDate,
+    endDate: timeline.endDate,
+  };
 }
 
 /**
@@ -770,7 +941,8 @@ export function computeDayStatus(log: DailyLog, config: ChallengeConfig): DaySta
 export function calculateStreakStats(
   logs: Record<string, DailyLog>,
   config: ChallengeConfig = DEFAULT_CONFIG,
-  userId: string = 'user_1'
+  userId: string = 'user_1',
+  timeline?: MemberTimeline
 ): StreakStats {
   const todayStr = formatDate(new Date());
   const startD = parseDate(config.startDate);
@@ -841,6 +1013,26 @@ export function calculateStreakStats(
   const currentDayNum = Math.max(1, Math.min(totalDays, getDayNumber(todayStr, config.startDate)));
   const completionRate = Math.min(100, Math.round(((totalCompletedDays + totalExemptDays) / totalDays) * 100));
 
+  // Per-member run: config.startDate is the CURRENT run's Day 1, so resets / misses before it
+  // come from the member's full timeline instead.
+  if (timeline) {
+    const allResets = timeline.resets.length;
+    return {
+      currentStreak,
+      longestStreak: Math.max(longestStreak, timeline.longestStreak),
+      resetsCount: allResets,
+      depositStatus: allResets > 0 || timeline.missedDays > 0 ? 'forfeited' : 'safe',
+      depositForfeitedAmount: allResets > 0 ? config.depositAmount : 0,
+      depositProtectedAmount: allResets === 0 ? config.depositAmount : 0,
+      lastResetDate: timeline.resets[allResets - 1]?.date,
+      totalCompletedDays,
+      totalExemptDays,
+      totalFailedDays: timeline.missedDays,
+      completionRate,
+      currentDayNumber: currentDayNum,
+    };
+  }
+
   return {
     currentStreak,
     longestStreak,
@@ -869,7 +1061,9 @@ export function calculateStreakStats(
 export function calculateSquadDepositLedger(
   allUsersLogs: Record<string, Record<string, DailyLog>>,
   users: UserProfile[],
-  config: ChallengeConfig
+  config: ChallengeConfig,
+  /** Per-member runs: a challenger plays (and can be penalised) until their own end date */
+  timelines?: Record<string, MemberTimeline>
 ): SquadDepositLedger {
   const challengers = users.filter(u => u.role !== 'admin');
   const balances: Record<string, ChallengerDepositBalance> = {};
@@ -919,8 +1113,15 @@ export function calculateSquadDepositLedger(
   const startD = parseDate(config.startDate);
   const todayStr = formatDate(new Date());
 
+  // Resets push a challenger's end date out, so the ledger runs until the last run ends
+  const lastEnd = Object.values(timelines || {}).reduce(
+    (max, t) => (t.endDate > max ? t.endDate : max),
+    getEndDate(config.startDate, config.durationDays)
+  );
+  const totalDays = getDaysDiff(config.startDate, lastEnd) + 1;
+
   // Evaluate past days from startDate up to yesterday
-  for (let i = 0; i < config.durationDays; i++) {
+  for (let i = 0; i < totalDays; i++) {
     const d = new Date(startD);
     d.setDate(d.getDate() + i);
     const dateStr = formatDate(d);
@@ -932,9 +1133,14 @@ export function calculateSquadDepositLedger(
     const survivors: Array<{ id: string; name: string; avatar: string }> = [];
 
     challengers.forEach(u => {
+      const t = timelines?.[u.id];
+      // Finished their run (or not started yet) – not in play that day
+      if (t && dateStr > t.endDate) return;
+      if (!t && i >= config.durationDays) return;
+      const dayCfg = getMemberDayConfig(config, u.id, dateStr);
       const userLogs = allUsersLogs[u.id] || {};
-      const log = userLogs[dateStr] || createDefaultLog(dateStr, config, u.id);
-      const status = computeDayStatus(log, config);
+      const log = userLogs[dateStr] || createDefaultLog(dateStr, dayCfg, u.id);
+      const status = computeDayStatus(log, dayCfg);
 
       if (status === 'completed' || status === 'exempt') {
         survivors.push({ id: u.id, name: u.name, avatar: u.avatar });
@@ -944,7 +1150,7 @@ export function calculateSquadDepositLedger(
     });
 
     // When someone misses and someone survives:
-    if (missers.length > 0 && survivors.length > 0 && missers.length < challengers.length) {
+    if (missers.length > 0 && survivors.length > 0) {
       const totalDeducted = missers.length * PENALTY_PER_MISSER;
       const awardedPerSurvivor = Math.floor(totalDeducted / survivors.length);
 
@@ -965,12 +1171,14 @@ export function calculateSquadDepositLedger(
         }
       });
 
+      // Everyone's Day N differs once runs reset – name the calendar date instead
+      const dayLabel = formatPrettyDate(dateStr, { day: 'numeric', month: 'short' });
       const desc =
         missers.length === 1 && survivors.length === 2
-          ? `${missers[0].name} missed Day ${i + 1}: ₹200 deducted (-₹200) → ₹100 added to ${survivors[0].name} & ₹100 added to ${survivors[1].name}`
+          ? `${missers[0].name} missed ${dayLabel}: ₹200 deducted (-₹200) → ₹100 added to ${survivors[0].name} & ₹100 added to ${survivors[1].name}`
           : missers.length === 2 && survivors.length === 1
-          ? `${missers[0].name} & ${missers[1].name} missed Day ${i + 1}: ₹200 deducted each (-₹400) → ₹400 added to ${survivors[0].name}`
-          : `${missers.map(m => m.name).join(', ')} missed Day ${i + 1}: ₹${totalDeducted} transferred to survivors (+₹${awardedPerSurvivor} each)`;
+          ? `${missers[0].name} & ${missers[1].name} missed ${dayLabel}: ₹200 deducted each (-₹400) → ₹400 added to ${survivors[0].name}`
+          : `${missers.map(m => m.name).join(', ')} missed ${dayLabel}: ₹${totalDeducted} transferred to survivors (+₹${awardedPerSurvivor} each)`;
 
       transactions.push({
         date: dateStr,

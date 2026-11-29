@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { Camera, ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { useChallenge } from '../../context/ChallengeContext';
-import { formatPrettyDate, getDayNumber } from '../../services/rulesEngine';
+import { formatPrettyDate } from '../../services/rulesEngine';
 import { Segmented, Sheet } from '../ui';
 
 interface PhotoGalleryModalProps {
@@ -10,7 +10,7 @@ interface PhotoGalleryModalProps {
 }
 
 export const PhotoGalleryModal: React.FC<PhotoGalleryModalProps> = ({ isOpen, onClose }) => {
-  const { allUsersLogs, users, currentUser, config } = useChallenge();
+  const { allUsersLogs, users, currentUser } = useChallenge();
   const challengers = users.filter(u => u.role !== 'admin');
   const defaultId = challengers.some(c => c.id === currentUser?.id) ? currentUser!.id : challengers[0]?.id || 'user_1';
   const [selectedUserId, setSelectedUserId] = useState<string>(defaultId);
@@ -29,10 +29,10 @@ export const PhotoGalleryModal: React.FC<PhotoGalleryModalProps> = ({ isOpen, on
       .sort((a, b) => a.date.localeCompare(b.date))
       .map(l => ({
         date: l.date,
-        dayNumber: getDayNumber(l.date, config.startDate),
+        dayNumber: l.dayNumber, // already relative to that challenger's own run
         url: l.tasks.progressPhoto.photoUrl!,
       }));
-  }, [allUsersLogs, selectedUserId, config.startDate]);
+  }, [allUsersLogs, selectedUserId]);
 
   if (!isOpen) return null;
   const first = photos[0];

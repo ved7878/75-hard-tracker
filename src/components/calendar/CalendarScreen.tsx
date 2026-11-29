@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import { RotateCcw } from 'lucide-react';
 import { useChallenge } from '../../context/ChallengeContext';
 import {
   formatDate,
@@ -11,7 +12,7 @@ import {
 } from '../../services/rulesEngine';
 import { DayDetailModal } from './DayDetailModal';
 import { DailyLog } from '../../types';
-import { ScreenTitle, Card, ProgressBar } from '../ui';
+import { ScreenTitle, Card, ProgressBar, Notice } from '../ui';
 
 interface CalendarScreenProps {
   onNavigateToDate: (date: string) => void;
@@ -38,7 +39,12 @@ const legend: Array<[string, string]> = [
 ];
 
 export const CalendarScreen: React.FC<CalendarScreenProps> = ({ onNavigateToDate, onEditDay }) => {
-  const { logs, config, setCurrentDate, currentUser } = useChallenge();
+  // `config` is this challenger's own run: their Day 1 / end date move with every reset
+  const { logs, config, setCurrentDate, currentUser, memberTimelines } = useChallenge();
+  const timeline = currentUser ? memberTimelines[currentUser.id] : undefined;
+  const resets = timeline?.resets || [];
+  const lastReset = resets[resets.length - 1];
+  const short = (d: string) => formatPrettyDate(d, { day: 'numeric', month: 'short' });
   const [selected, setSelected] = useState<DailyLog | null>(null);
   const todayStr = formatDate(new Date());
 
@@ -92,9 +98,15 @@ export const CalendarScreen: React.FC<CalendarScreenProps> = ({ onNavigateToDate
           </div>
           <div className="flex gap-5 text-right">
             <div>
-              <p className="text-lg font-bold text-rose-400 tabular">{counts.missed}</p>
+              <p className="text-lg font-bold text-rose-400 tabular">{timeline ? timeline.missedDays : counts.missed}</p>
               <p className="text-[12px] text-zinc-500">Missed</p>
             </div>
+            {timeline && (
+              <div>
+                <p className="text-lg font-bold text-amber-400 tabular">{resets.length}</p>
+                <p className="text-[12px] text-zinc-500">Resets</p>
+              </div>
+            )}
             <div>
               <p className="text-lg font-bold text-sky-400 tabular">{counts.exempt}</p>
               <p className="text-[12px] text-zinc-500">Exempt</p>
@@ -103,6 +115,34 @@ export const CalendarScreen: React.FC<CalendarScreenProps> = ({ onNavigateToDate
         </div>
         <ProgressBar value={(secured / config.durationDays) * 100} tone="emerald" className="mt-3" />
       </Card>
+
+      {lastReset && (
+        <Notice
+          tone="amber"
+          icon={RotateCcw}
+          title={`Day 1 is now ${short(timeline!.startDate)} · ends ${formatPrettyDate(timeline!.endDate, {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+          })}`}
+        >
+          {lastReset.reason === 'missed'
+            ? `Missed ${short(lastReset.date)}, so the 75 days restarted on ${short(lastReset.restartDate)}.`
+            : `Habit list changed on ${short(lastReset.date)}, so the 75 days restarted that day.`}
+          {resets.length > 1 && (
+            <span className="block mt-1 text-[12px] text-zinc-500">
+              Earlier resets:{' '}
+              {resets
+                .slice(0, -1)
+                .slice(-4)
+                .reverse()
+                .map(r => `${short(r.date)} (${r.reason === 'missed' ? 'missed' : 'habits changed'})`)
+                .join(' · ')}
+              {resets.length > 5 ? ' …' : ''}
+            </span>
+          )}
+        </Notice>
+      )}
 
       <Card padded={false} className="p-3">
         <div className="grid grid-cols-7 gap-1.5 mb-1.5">

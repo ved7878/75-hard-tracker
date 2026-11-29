@@ -43,10 +43,12 @@ interface AdminDayEditorProps {
  * saved automatically and the status chip shows whether it reached the cloud.
  */
 export const AdminDayEditor: React.FC<AdminDayEditorProps> = ({ challengers, userId, date, onChangeUser, onChangeDate }) => {
-  const { allUsersLogs, config, adminUpdateLog, approveException, rejectException } = useChallenge();
+  const { allUsersLogs, getMemberConfigFor, adminUpdateLog, approveException, rejectException } = useChallenge();
 
   const user = challengers.find(c => c.id === userId) || challengers[0];
   const uid = user?.id || userId;
+  // This challenger's own habits for that date and their current run's dates
+  const config = getMemberConfigFor(uid, date);
   const log: DailyLog = (allUsersLogs[uid] || {})[date] || createDefaultLog(date, config, uid);
   const { completedCount, totalCount, allCompleted } = validateDayTasks(log, config);
   const phase = getChallengePhase(date, config);
@@ -184,7 +186,9 @@ export const AdminDayEditor: React.FC<AdminDayEditorProps> = ({ challengers, use
               {phase.phase === 'active'
                 ? `Day ${phase.dayNumber} of ${config.durationDays}`
                 : phase.phase === 'before'
-                ? 'Before challenge start'
+                ? date < todayStr
+                  ? 'Earlier run (before a reset)'
+                  : 'Before challenge start'
                 : 'After challenge end'}
             </span>
           </div>

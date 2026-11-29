@@ -9,6 +9,8 @@ import {
   SquadMemberStatus,
   PendingExceptionItem,
   SquadDepositLedger,
+  HabitConfig,
+  MemberTimeline,
 } from '../types';
 import {
   DEFAULT_CONFIG,
@@ -26,6 +28,10 @@ import {
   currentTimeHHMM,
   getEffectiveWakeUpTarget,
   applyLateTravelLock,
+  computeMemberTimeline,
+  getMemberConfig,
+  getMemberDayConfig,
+  applyHabitChange,
 } from '../services/rulesEngine';
 import { supabaseService } from '../services/supabaseService';
 import { feedback } from '../services/feedback';
@@ -33,7 +39,26 @@ import { setupReminders, getReminderPrefs, setReminderProgress } from '../servic
 import { useNow } from '../hooks/useNow';
 
 interface ChallengeContextType {
+  /**
+   * Rules for whoever is on screen: a challenger (or the referee previewing one) gets THEIR
+   * habit list and THEIR current run's start / end dates. The referee's own view gets the squad config.
+   */
   config: ChallengeConfig;
+  /** The squad-wide config exactly as saved (Admin -> Rules & dates edits this) */
+  baseConfig: ChallengeConfig;
+  /** Each challenger's current run (start / end dates after every reset) */
+  memberTimelines: Record<string, MemberTimeline>;
+  /** Config for one challenger - habits for `date` (default today) and their run's dates */
+  getMemberConfigFor: (userId: string, date?: string) => ChallengeConfig;
+  /**
+   * Change one challenger's habit list (`target` = their id) or the squad default list
+   * (`target` = 'default', applies to everyone without a personal list). `habits = null`
+   * puts a challenger back on the default list. Anyone whose list changes restarts at Day 1 today.
+   */
+  updateMemberHabits: (
+    target: string,
+    habits: HabitConfig[] | null
+  ) => Promise<{ success: boolean; message?: string; restarted: string[] }>;
   updateConfig: (patch: Partial<ChallengeConfig>) => Promise<{ success: boolean; message?: string }>;
   // Auth & Multi-user
   currentUser: UserProfile | null;
@@ -101,7 +126,7 @@ const ChallengeContext = createContext<ChallengeContextType | undefined>(undefin
 const AUTH_STORAGE_KEY = '75hard_active_user_id';
 
 export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [config, setConfigState] = useState<ChallengeConfig>(DEFAULT_CONFIG);
+  const [baseConfig, setConfigState] = useState<ChallengeConfig>(DEFAULT_CONFIG);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [rawLogs, setAllUsersLogs] = useState<Record<string, Record<string, DailyLog>>>({});
@@ -148,25 +173,59 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const isTodayDate = currentDate === todayStr;
   const isAdmin = currentUser?.role === 'admin';
+
+  // Every challenger runs their own 75 days: a missed day or a habit change restarts them,
+  // which moves their Day 1 and end date. Worked out from the logs on every change.
+  const memberTimelines = useMemo<Record<string, MemberTimeline>>(() => {
+    const out: Record<string, MemberTimeline> = {};
+    users
+      .filter(u => u.role !== 'admin')
+      .forEach(u => {
+        const uLogs = rawLogs[u.id] || {};
+        // Added mid-challenge: their run starts when they joined (or first logged), not on the squad start
+        const created = u.createdAt && !Number.isNaN(Date.parse(u.createdAt)) ? formatDate(new Date(u.createdAt)) : undefined;
+        const firstLog = Object.keys(uLogs).sort()[0];
+        const joinedOn = created && firstLog && firstLog < created ? firstLog : created;
+        out[u.id] = computeMemberTimeline(baseConfig, u.id, uLogs, { joinedOn, today: todayStr });
+      });
+    return out;
+  }, [users, rawLogs, baseConfig, todayStr]);
+
+  const getMemberConfigFor = useCallback(
+    (userId: string, date?: string): ChallengeConfig => {
+      const t = memberTimelines[userId];
+      if (!t) return date ? getMemberDayConfig(baseConfig, userId, date) : baseConfig;
+      const cfg = getMemberConfig(baseConfig, t, todayStr);
+      return date ? { ...cfg, habits: getMemberDayConfig(baseConfig, userId, date).habits } : cfg;
+    },
+    [baseConfig, memberTimelines, todayStr]
+  );
+
+  // What the screens run on: the on-screen challenger's own habits and dates
+  const config = useMemo(
+    () => (currentUser && memberTimelines[currentUser.id] ? getMemberConfigFor(currentUser.id) : baseConfig),
+    [currentUser, memberTimelines, getMemberConfigFor, baseConfig]
+  );
   // The referee never edits through the challenger screens (Today / Checklist / Travel) –
   // those are read-only previews for them. All referee edits go through adminUpdateLog
   // (Admin → Edit day), so there is exactly one save path for referee changes.
   const isEditable = !isAdmin && isDateEditable(currentDate, config, false);
 
   // Day numbers stored inside logs were computed with whatever start date was active when the
-  // log was written. Always recompute them from the CURRENT start date so changing the start
-  // date in the admin panel is reflected everywhere immediately.
+  // log was written. Always recompute them from each challenger's CURRENT run so resets and
+  // start-date changes show everywhere immediately (days before the run come out as <= 0).
   const allUsersLogs = useMemo(() => {
     const out: Record<string, Record<string, DailyLog>> = {};
     Object.entries(rawLogs).forEach(([uid, uLogs]) => {
+      const start = memberTimelines[uid]?.startDate || baseConfig.startDate;
       const fixed: Record<string, DailyLog> = {};
       Object.entries(uLogs || {}).forEach(([date, log]) => {
-        fixed[date] = { ...log, dayNumber: getDayNumber(log.date || date, config.startDate) };
+        fixed[date] = { ...log, dayNumber: getDayNumber(log.date || date, start) };
       });
       out[uid] = fixed;
     });
     return out;
-  }, [rawLogs, config.startDate]);
+  }, [rawLogs, baseConfig.startDate, memberTimelines]);
 
   // Push queued cloud saves when the app goes to the background / tab closes
   useEffect(() => {
@@ -193,17 +252,18 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   // Squad Deposit & Penalty Transfer Ledger
   const depositLedger = useMemo<SquadDepositLedger>(() => {
-    return calculateSquadDepositLedger(allUsersLogs, users, config);
-  }, [allUsersLogs, users, config]);
+    return calculateSquadDepositLedger(allUsersLogs, users, baseConfig, memberTimelines);
+  }, [allUsersLogs, users, baseConfig, memberTimelines]);
 
   // Compute Squad members
   const squadMembers = useMemo<SquadMemberStatus[]>(() => {
     const challengers = users.filter(u => u.role !== 'admin');
     return challengers.map(u => {
       const uLogs = allUsersLogs[u.id] || {};
-      const todayLog = uLogs[todayStr] || createDefaultLog(todayStr, config, u.id);
-      const { completedCount, totalCount, allCompleted } = validateDayTasks(todayLog, config);
-      const streakStats = calculateStreakStats(uLogs, config, u.id);
+      const uConfig = getMemberConfigFor(u.id);
+      const todayLog = uLogs[todayStr] || createDefaultLog(todayStr, uConfig, u.id);
+      const { completedCount, totalCount, allCompleted } = validateDayTasks(todayLog, uConfig);
+      const streakStats = calculateStreakStats(uLogs, uConfig, u.id, memberTimelines[u.id]);
       const hasPending = Object.values(uLogs).some(
         l => l.sickness?.isSick && l.sickness?.status === 'pending'
       );
@@ -217,12 +277,12 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         currentStreak: streakStats.currentStreak,
         depositStatus: streakStats.depositStatus,
         hasPendingException: hasPending,
-        depositAmount: u.depositAmount !== undefined ? u.depositAmount : config.depositAmount,
-        currentDeposit: balanceInfo?.currentDeposit ?? (u.depositAmount !== undefined ? u.depositAmount : config.depositAmount),
+        depositAmount: u.depositAmount !== undefined ? u.depositAmount : baseConfig.depositAmount,
+        currentDeposit: balanceInfo?.currentDeposit ?? (u.depositAmount !== undefined ? u.depositAmount : baseConfig.depositAmount),
         netDepositChange: balanceInfo?.netChange ?? 0,
       };
     });
-  }, [users, allUsersLogs, todayStr, config, depositLedger]);
+  }, [users, allUsersLogs, todayStr, baseConfig, depositLedger, getMemberConfigFor, memberTimelines]);
 
   // Compute Pending Exceptions for Admin Queue
   const pendingExceptions = useMemo<PendingExceptionItem[]>(() => {
@@ -329,8 +389,8 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   // Midday progress push (2:30 PM) + bedtime reminder (10 PM)
   useEffect(() => {
-    setupReminders(getReminderPrefs({ enabled: config.reminderEnabled, time: config.reminderTime }));
-  }, [config.reminderTime, config.reminderEnabled]);
+    setupReminders(getReminderPrefs({ enabled: baseConfig.reminderEnabled, time: baseConfig.reminderTime }));
+  }, [baseConfig.reminderTime, baseConfig.reminderEnabled]);
 
   // Re-check every 10 min too: the wake-up check-in closes with time, not with an edit
   const reminderClock = useNow(10 * 60_000);
@@ -341,24 +401,25 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setReminderProgress(null);
       return;
     }
-    const log = allUsersLogs[me.id]?.[todayStr] || createDefaultLog(todayStr, config, me.id);
-    const v = validateDayTasks(log, config);
-    const dayNumber = getDayNumber(todayStr, config.startDate);
+    const myConfig = getMemberConfigFor(me.id);
+    const log = allUsersLogs[me.id]?.[todayStr] || createDefaultLog(todayStr, myConfig, me.id);
+    const v = validateDayTasks(log, myConfig);
+    const dayNumber = getDayNumber(todayStr, myConfig.startDate);
     // A missed wake-up check-in can't be logged any more – don't nudge for it
-    const wakeUpClosed = !isWakeUpCheckInOpen(log, config);
+    const wakeUpClosed = !isWakeUpCheckInOpen(log, myConfig);
     const pending = v.items
       .filter(i => i.required !== false && !i.isCompleted && !(i.id === 'wakeUp' && wakeUpClosed))
       .map(i => i.title);
     setReminderProgress({
       date: todayStr,
       dayNumber,
-      active: dayNumber >= 1 && dayNumber <= config.durationDays,
+      active: dayNumber >= 1 && dayNumber <= myConfig.durationDays,
       done: v.completedCount,
       total: v.totalCount,
       allDone: v.allCompleted,
       pending,
     });
-  }, [allUsersLogs, todayStr, config, currentUser, reminderClock]);
+  }, [allUsersLogs, todayStr, getMemberConfigFor, currentUser, reminderClock]);
 
   // Unified login for challengers and the referee. In cloud mode the database checks the
   // password / PIN (they never reach the browser); there are no built-in admin credentials.
@@ -440,6 +501,7 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       // Read the LATEST log (not this render's snapshot): a photo upload that finishes after
       // the user ticked other habits must not wipe those ticks.
+      const config = getMemberConfigFor(currentUser.id, currentDate);
       const existing =
         rawLogsRef.current[currentUser.id]?.[currentDate] || createDefaultLog(currentDate, config, currentUser.id);
       const before = validateDayTasks(existing, config);
@@ -501,7 +563,7 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       supabaseService.saveLogDebounced(currentUser.id, updated);
       return true;
     },
-    [currentUser, currentDate, config, isEditable, isAdmin]
+    [currentUser, currentDate, getMemberConfigFor, isEditable, isAdmin]
   );
 
   // Tomorrow's travel plan: lets a challenger set tomorrow's trip (and so tomorrow's
@@ -517,6 +579,7 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (patch: Partial<TravelInfo>): Promise<boolean> => {
       if (!currentUser || currentUser.id === 'admin' || isAdmin) return false;
       const date = addDays(formatDate(new Date()), 1);
+      const config = getMemberConfigFor(currentUser.id, date);
       const existing = rawLogsRef.current[currentUser.id]?.[date] || createDefaultLog(date, config, currentUser.id);
       const travel: TravelInfo = { ...existing.travel, ...patch, plannedAt: new Date().toISOString() };
       if (!travel.isTravelling) travel.hours = 0;
@@ -545,14 +608,23 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       supabaseService.saveLogDebounced(currentUser.id, updated);
       return true;
     },
-    [currentUser, config, isAdmin]
+    [currentUser, getMemberConfigFor, isAdmin]
   );
 
   // Admin: Update System Config
   const updateConfig = async (patch: Partial<ChallengeConfig>) => {
-    const updated = normalizeConfig({ ...config, ...patch });
+    const updated = normalizeConfig({ ...baseConfig, ...patch });
     setConfigState(updated);
     return supabaseService.saveConfig(updated);
+  };
+
+  // Admin: personal habit lists. Any real change restarts that challenger at Day 1 today.
+  const updateMemberHabits = async (target: string, habits: HabitConfig[] | null) => {
+    if (!isAdmin) return { success: false, message: 'Referee only.', restarted: [] as string[] };
+    const ids = users.filter(u => u.role !== 'admin').map(u => u.id);
+    const { patch, restarted } = applyHabitChange(baseConfig, ids, target, habits, todayStr);
+    const res = await updateConfig(patch);
+    return { ...res, restarted };
   };
 
   // Admin: Add Challenger
@@ -588,6 +660,11 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const res = await supabaseService.deleteUser(id);
     if (res.success) {
       setUsers(prev => prev.filter(u => u.id !== id));
+      // Drop their personal habit list so a future challenger with the same id starts clean
+      if (baseConfig.memberPlans?.[id]) {
+        const { [id]: _removed, ...rest } = baseConfig.memberPlans;
+        updateConfig({ memberPlans: rest });
+      }
       return true;
     }
     return false;
@@ -601,6 +678,7 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     opts: { debounce?: boolean } = {}
   ): Promise<boolean> => {
     if (!isAdmin) return false;
+    const config = getMemberConfigFor(userId, dateStr);
     // Always build on the LATEST copy of the day so quick successive edits stack up
     const existing = rawLogsRef.current[userId]?.[dateStr] || createDefaultLog(dateStr, config, userId);
     const before = validateDayTasks(existing, config);
@@ -682,8 +760,13 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   // Streak Stats
   const streakStats = useMemo(() => {
-    return calculateStreakStats(logs, config, currentUser?.id || 'user_1');
-  }, [logs, config, currentUser]);
+    return calculateStreakStats(
+      logs,
+      config,
+      currentUser?.id || 'user_1',
+      currentUser ? memberTimelines[currentUser.id] : undefined
+    );
+  }, [logs, config, currentUser, memberTimelines]);
 
   const celebrateCompletion = useCallback(() => {
     try {
@@ -699,6 +782,10 @@ export const ChallengeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const value = {
     config,
+    baseConfig,
+    memberTimelines,
+    getMemberConfigFor,
+    updateMemberHabits,
     updateConfig,
     currentUser,
     users,
