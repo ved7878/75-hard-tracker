@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { ChevronLeft } from 'lucide-react';
+import { SpeedInsights } from '@vercel/speed-insights/react';
 import { ChallengeProvider, useChallenge } from './context/ChallengeContext';
 import { Header } from './components/common/Header';
 import { BottomNav } from './components/common/BottomNav';
@@ -101,6 +102,7 @@ const MainAppContent: React.FC = () => {
 export const App: React.FC = () => (
   <ChallengeProvider>
     <MainAppContent />
+    <SpeedInsights />
   </ChallengeProvider>
 );
 
